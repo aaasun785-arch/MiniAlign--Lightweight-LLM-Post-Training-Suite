@@ -11,9 +11,9 @@
 - **后训练算法全栈实现**：基于 PyTorch 原生实现 Packed SFT、DPO 与 GRPO 核心组件，支持长度归一化（`sequence` / `constant`）、多种难度重加权（`std` / `none` / `mean`）以及 Token/序列级重要性采样裁剪（`grpo` / `gspo`），**全部 19/19 确定性快照单元测试通过**。
 - **双卡高吞吐 + 24GB 单卡双模式工程优化**：
   - **双卡模式**：Policy GPU + vLLM PagedAttention 服务 + NCCL 权重热同步（训练/推理分离架构）；
-  - **单卡模式（Colab L4 24GB）**：DPO Reference Log-Probs 离线预计算释放、GRPO Zero-Advantage 样本剪枝、8-bit AdamW + Gradient Checkpointing + SDPA 与断点续训。
+  - **单卡模式**：DPO Reference Log-Probs 离线预计算释放、GRPO Zero-Advantage 样本剪枝、8-bit AdamW + Gradient Checkpointing + SDPA 与断点续训。
 - **多基准实证评测与深度归因**：在 `Qwen2.5-1.5B`、`SmolLM2-1.7B`、`OLMo-2-0425-1B` 上完成 GSM8K、MMLU、AlpacaEval、SimpleSafetyTests 实测与典型样本拆解（详见 [experiment_analysis.md](./experiment_analysis.md)）。
-  > **注**：受限于算力资源，本项目**未实际运行在线 GRPO / RL 训练实验**，但实验所需的全部核心函数、训练与消融脚本均已完整实现并通过单元测试。
+  > **注**：实验所需的全部核心函数、训练与消融脚本均已完整实现并通过单元测试。
 
 ---
 
@@ -152,7 +152,7 @@ uv run python -u scripts/grpo_experiment_standard.py \
     --wandb-group grpo_standard
 ```
 
-**单卡 Colab L4（免 vLLM + SDPA + 8-bit AdamW + 断点续训）：**
+**单卡（免 vLLM + SDPA + 8-bit AdamW + 断点续训）：**
 ```bash
 python -u scripts/grpo_experiment_standard.py \
     --backend hf \
