@@ -151,6 +151,7 @@ python -u scripts/grpo_experiment_standard.py \
 
 ---
 
-## 讲义理论题与思考题
+## 详细实验分析与讲义理论题
 
-讲义中的 7 道理论推导与思考题（`baseline_calcs`、`think_about_length_normalization`、`think_about_rft`、`derive_difficulty_reweightings`、`think_about_advantage_normalization`、`derive_surrogate_objectives`、`think_about_importance_reweighting`）完整解答见 [grpo_writeup_answers.md](./grpo_writeup_answers.md)。
+- **实验结果详细分析与思考**：见 [experiment_analysis.md](./experiment_analysis.md)（包含 Prompting Baselines 典型失败案例、MMLU 假性下降排查、SimpleSafetyTests 安全性跃迁、DPO 曲线与基座差异分析以及 GRPO 工程/算法思考）。
+- **讲义理论题与思考题解答**：讲义中的 7 道理论推导与思考题（`baseline_calcs`、`think_about_length_normalization`、`think_about_rft`、`derive_difficulty_reweightings`、`think_about_advantage_normalization`、`derive_surrogate_objectives`、`think_about_importance_reweighting`）完整解答见 [grpo_writeup_answers.md](./grpo_writeup_answers.md)。
