@@ -44,12 +44,17 @@
 
 ### 3. DPO 偏好对齐训练（Anthropic HH 单轮数据）
 
-在 Anthropic HH 单轮偏好数据（12,800 train / 200 val，`max_length=512`，`effective_batch_size=64`，`beta=0.1`，`200 steps`）上完成了两组 DPO 训练实验：
+在 Anthropic HH 单轮偏好数据（12,800 train / 200 val，`max_length=512`，`effective_batch_size=64`，`beta=0.1`，`200 steps`）上完成了两组 DPO 训练实验（Wandb Project：[cs336-alignment-dpo](https://wandb.ai/aaasun18-beihang-university/cs336-alignment-dpo)）：
 
-| 模型 | 优化器 & 学习率 | Final `val/loss` | Final `val/reward_acc` | Final `val/margin` |
-| :--- | :--- | :---: | :---: | :---: |
-| `Qwen2.5-1.5B-Instruct` | AdamW, `lr=1e-6` | 0.6602 | 57.50% | 0.1093 |
-| `SmolLM2-1.7B-SFT-Only` | AdamW8bit, `lr=5e-6` (预计算 ref) | **0.6203** | **66.00%** | **0.2279** |
+| 模型 | 优化器 & 学习率 | `train/grad_norm` | Final `val/loss` | Final `val/reward_acc` | Final `val/margin` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `Qwen2.5-1.5B-Instruct` | AdamW, `lr=1e-6` | ~18–22 | 0.6602 | 57.50% | 0.1093 |
+| `SmolLM2-1.7B-SFT-Only` | AdamW8bit, `lr=5e-6` (预计算 ref) | **~7–8** | **0.6203** | **66.00%** | **0.2279** |
+
+**训练曲线与对比分析**：
+- 两组实验的 `val/loss` 均从理论初始值 $\ln 2 \approx 0.693$ 稳定下降，`val/margin` 持续拉大，验证了 DPO 损失与训练流程的正确性；
+- **`SmolLM2-1.7B-SFT-Only`** 作为纯 SFT 模型（未经偏好对齐），在 `lr=5e-6` 下呈现出非常清晰的对齐动态：`val/loss` 降至 `0.6203`，`val/margin` 稳步升至 `0.2279`，`val/reward_acc` 从 ~48% 持续提升至 **66.00%**，且梯度范数平稳保持在 `7–8`；
+- **`Qwen2.5-1.5B-Instruct`** 由于本身已做过官方后训练对齐且学习率更保守（`1e-6`），`val/reward_acc` 在前 25 步上升后较快进入平台期（最终 `57.50%`）。
 
 ---
 
