@@ -17,16 +17,57 @@
 
 ---
 
-## 系统架构（GRPO 训练闭环）
+## 系统架构（从 Base Model 出发的完整后训练管线）
 
 ```mermaid
-flowchart LR
-    A["Prompt Batch (B prompts)"] --> B["Rollout Engine<br/>vLLM Server (GPU 1) / HF generate (GPU 0)"]
-    B -->|"B × G responses"| C["Verifiable Reward Grader<br/>(r1_zero / question_only)"]
-    C -->|"raw_rewards"| D["Group Normalization<br/>GRPO / Dr.GRPO / RFT / MaxRL"]
-    D -->|"Zero-Advantage Pruning"| E["Policy Gradient & Clipping<br/>On-policy / Off-policy GRPO / GSPO"]
-    E -->|"Grad Accum + Clip + AdamW"| F["Policy Model (GPU 0)"]
-    F -->|"NCCL Weight Sync"| B
+flowchart TB
+    BASE["Base Model\n(Qwen2.5-1.5B / OLMo-2-0425-1B)"]
+
+    subgraph ALIGN ["Track A: Instruction & Preference Alignment (SFT → DPO)"]
+        direction LR
+        SFT_DATA["UltraChat-200k\n(50k Single-Turn)"] --> SFT["Stage 1: Packed SFT\nseq_len=512 · lr=2e-5 · Cosine"]
+        SFT --> SFT_M["SFT Model"]
+        SFT_M --> DPO["Stage 2: DPO Alignment\nβ=0.1 · Precomputed ref_log_probs\nAdamW / 8-bit AdamW"]
+        HH_DATA["Anthropic HH\n(12.8k Pairs)"] --> DPO
+        DPO --> DPO_M["DPO Aligned Model"]
+    end
+
+    subgraph RL ["Track B: Reasoning RL Closed Loop (GRPO & Variants)"]
+        direction TB
+        P_BATCH["1. Prompt Batch\nB prompts from GSM8K"] --> ROLLOUT["2. Rollout Generation\nGPU 1: vLLM (PagedAttention + Prefix Cache)\nor GPU 0: HF generate (Colab L4)"]
+        ROLLOUT -->|"B × G responses"| GRADER["3. Verifiable Reward Grader\nr1_zero / question_only\n(format_reward, answer_reward)"]
+        GRADER -->|"raw_rewards"| GNORM["4. Group Advantage Normalization\nGRPO (std) · Dr. GRPO (none)\nMaxRL (mean) · RFT (no baseline)"]
+        GNORM --> PRUNE["5. Tokenization & Zero-Advantage Pruning\nresponse_mask + drop A == 0 samples"]
+        PRUNE --> FWD["6. Policy Forward (GPU 0)\nlog π_θ(y_t | x, y_<t) + token_entropy\n(optional old_log_probs for off-policy)"]
+        FWD --> LOSS["7. Policy Gradient & Aggregation\nOn-policy / noclip / GRPO clip / GSPO clip\nSequence Norm vs Constant Norm"]
+        LOSS --> OPT["8. Optimizer Update (GPU 0)\nGrad Accumulation + clip_grad_norm_ + AdamW"]
+        OPT -->|"NCCL Weight Sync"| ROLLOUT
+    end
+
+    EVAL["Multi-Benchmark Evaluation\nGSM8K · MMLU · AlpacaEval · SimpleSafetyTests"]
+
+    BASE -->|"Zero-shot / 3-shot"| EVAL
+    BASE --> SFT
+    BASE --> P_BATCH
+    SFT_M --> EVAL
+    DPO_M --> EVAL
+    OPT -->|"Periodic Val & Checkpoint"| EVAL
+
+    classDef base fill:#eff6ff,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef sft fill:#ecfdf5,stroke:#059669,stroke-width:1.5px,color:#064e3b
+    classDef dpo fill:#f5f3ff,stroke:#7c3aed,stroke-width:1.5px,color:#4c1d95
+    classDef rl_inf fill:#fff7ed,stroke:#ea580c,stroke-width:1.5px,color:#7c2d12
+    classDef rl_train fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#7f1d1d
+    classDef data fill:#f8fafc,stroke:#64748b,stroke-width:1.2px,color:#334155
+    classDef eval fill:#fefce8,stroke:#ca8a04,stroke-width:2px,color:#713f12
+
+    class BASE base
+    class SFT,SFT_M sft
+    class DPO,DPO_M dpo
+    class SFT_DATA,HH_DATA,P_BATCH data
+    class ROLLOUT,GRADER rl_inf
+    class GNORM,PRUNE,FWD,LOSS,OPT rl_train
+    class EVAL eval
 ```
 
 ---
