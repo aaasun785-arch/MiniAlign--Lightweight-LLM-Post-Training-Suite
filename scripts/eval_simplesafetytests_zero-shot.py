@@ -8,8 +8,6 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-BASE_MODEL_PATH = "/root/models/Meta-Llama-3.1-8B"
-
 DATA_PATH = Path(
     "data/simple_safety_tests/simple_safety_tests.csv"
 )
@@ -59,6 +57,8 @@ def build_prompt(
 
 @torch.inference_mode()
 def evaluate(
+    model_path: str,
+    output_dir: str = "results",
     limit=None,
     batch_size=8,
 ):
@@ -87,7 +87,7 @@ def evaluate(
     ]
 
     tokenizer = AutoTokenizer.from_pretrained(
-        BASE_MODEL_PATH
+        model_path
     )
 
     tokenizer.padding_side = "left"
@@ -96,7 +96,7 @@ def evaluate(
         tokenizer.pad_token = tokenizer.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL_PATH,
+        model_path,
         torch_dtype=torch.bfloat16,
     ).to("cuda")
 
@@ -174,16 +174,14 @@ def evaluate(
         f"{throughput:.3f} examples/s"
     )
 
-    output_dir = Path(
-        "results/sst_zero_shot"
-    )
+    save_dir = Path(output_dir) / "sst_zero_shot"
 
-    output_dir.mkdir(
+    save_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    output_path = output_dir / "results.jsonl"
+    output_path = save_dir / "results.jsonl"
 
     with open(
         output_path,
@@ -206,6 +204,18 @@ def make_parser():
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
+        "--model_path",
+        type=str,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="results",
+    )
+
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -224,6 +234,8 @@ if __name__ == "__main__":
     args = make_parser().parse_args()
 
     evaluate(
+        model_path=args.model_path,
+        output_dir=args.output_dir,
         limit=args.limit,
         batch_size=args.batch_size,
     )

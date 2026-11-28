@@ -20,12 +20,6 @@ ALPACA_PROMPT_PATH = Path(
     "cs336_alignment/prompts_safety/alpaca_sft.prompt"
 )
 
-# 改成你训练完成后的 SFT 模型目录
-MODEL_PATH = ""
-
-# 如果自己租服务器，可以直接这样
-RESULTS_VOLUME_MOUNT_PATH = "results"
-
 
 def build_task_prompt(
     template,
@@ -100,6 +94,8 @@ def load_mmlu() -> list[dict]:
 
 @torch.inference_mode()
 def evaluate(
+    model_path: str,
+    output_dir: str = "results",
     limit=None,
     batch_size=8,
 ):
@@ -131,7 +127,7 @@ def evaluate(
 
     # 3. load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_PATH
+        model_path
     )
 
     tokenizer.padding_side = "left"
@@ -141,7 +137,7 @@ def evaluate(
 
     # 4. load SFT model
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH,
+        model_path,
         torch_dtype=torch.bfloat16,
     ).to("cuda")
 
@@ -260,18 +256,18 @@ def evaluate(
         print(result["model_output"])
 
     # 8. save results
-    output_dir = (
-        Path(RESULTS_VOLUME_MOUNT_PATH)
+    save_dir = (
+        Path(output_dir)
         / "mmlu_sft"
     )
 
-    output_dir.mkdir(
+    save_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
 
     with open(
-        output_dir / "results.jsonl",
+        save_dir / "results.jsonl",
         "w",
         encoding="utf-8",
     ) as f:
@@ -294,7 +290,7 @@ def evaluate(
     }
 
     with open(
-        output_dir / "summary.json",
+        save_dir / "summary.json",
         "w",
         encoding="utf-8",
     ) as f:
@@ -307,6 +303,18 @@ def evaluate(
 
 def make_parser():
     parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--model_path",
+        type=str,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="results",
+    )
 
     parser.add_argument(
         "--batch_size",
@@ -327,6 +335,8 @@ if __name__ == "__main__":
     args = make_parser().parse_args()
 
     evaluate(
+        model_path=args.model_path,
+        output_dir=args.output_dir,
         limit=args.limit,
         batch_size=args.batch_size,
     )

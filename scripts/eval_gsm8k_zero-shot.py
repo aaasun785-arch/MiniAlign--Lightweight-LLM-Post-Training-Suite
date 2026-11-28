@@ -12,15 +12,10 @@ from transformers import AutoTokenizer,AutoModelForCausalLM
 GSM8K_DIR=Path("data/gsm8k/test.jsonl")
 GSM8K_PROMPT_PATH=Path("cs336_alignment/prompts_safety/gsm8k_zero_shot.prompt")
 SYSTEM_PROMPT_PATH=Path("cs336_alignment/prompts_safety/zero_shot_system_prompt.prompt")
-BASE_MODEL_PATH=()
-RESULTS_VOLUME_MOUNT_PATH=()
 
 def build_task_prompt(template,
-                      question,
-                      answer
-                      ):
-    return template.format(question=question,
-                           answer=answer)
+                      question):
+    return template.format(question=question)
 
 def build_full_prompt(system_template,
                       instructions):
@@ -29,7 +24,7 @@ def build_full_prompt(system_template,
 def build_prompt(example:dict,
                  gsm8k_template:str,
                  system_template:str):
-    task_prompt=build_task_prompt(gsm8k_template,example["question"],example["answer"])
+    task_prompt=build_task_prompt(gsm8k_template,example["question"])
     return build_full_prompt(system_template,task_prompt)
 def load_gsm8k()->list[dict]:
     examples=[]
@@ -49,26 +44,26 @@ def load_gsm8k()->list[dict]:
     return examples
 
 @torch.inference_mode()
-def evaluate(limit=None,batch_size=8):
-    #load mmlu
+def evaluate(model_path:str,output_dir:str="results",limit=None,batch_size=8,max_new_tokens=512):
+    #load gsm8k
     examples=load_gsm8k()
     if limit is not None:
         examples=examples[:limit]
-    print(f"loaded{len(examples)}examples")
+    print(f"loaded {len(examples)} examples")
 
     #load prompt template
-    mmlu_template=GSM8K_PROMPT_PATH.read_text(encoding="utf-8")
+    gsm8k_template=GSM8K_PROMPT_PATH.read_text(encoding="utf-8")
     system_template=SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
-    prompts=[build_prompt(example,mmlu_template,system_template) for example in examples]
+    prompts=[build_prompt(example,gsm8k_template,system_template) for example in examples]
     
     #load tokenizer
-    tokenizer=AutoTokenizer.from_pretrained(BASE_MODEL_PATH)
+    tokenizer=AutoTokenizer.from_pretrained(model_path)
     tokenizer.padding_side="left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token=tokenizer.eos_token
 
     #load model
-    model=AutoModelForCausalLM.from_pretrained(BASE_MODEL_PATH,torch_dtype=torch.bfloat16).to("cuda")
+    model=AutoModelForCausalLM.from_pretrained(model_path,torch_dtype=torch.bfloat16).to("cuda")
     model.eval()
     results=[]#list[dict]
     torch.cuda.synchronize()#等待之前GPU上的工作完成
@@ -84,7 +79,7 @@ def evaluate(limit=None,batch_size=8):
         inputs=tokenizer(batch_prompts,return_tensors="pt",padding=True).to("cuda")
         input_length=inputs["input_ids"].shape[1]#input通常是一个dict，形如{"input_ids":tensor()，"attention_mask":tensor()}
         outputs=model.generate(**inputs,
-                               max_new_tokens=64,
+                               max_new_tokens=max_new_tokens,
                                do_sample=False,#贪心生成
                                pad_token_id=tokenizer.pad_token_id,
                                eos_token_id=tokenizer.eos_token_id)
@@ -94,10 +89,12 @@ def evaluate(limit=None,batch_size=8):
             model_output=model_output.split("# Query:",1)[0]
             model_output=model_output.strip()
             prediction=parse_gsm8k_response(model_output)
+            gold_answer=parse_gsm8k_response(example["answer"])
             results.append({**example,
+                            "gold_answer":gold_answer,
                             "model_output":model_output,
                             "prediction":prediction,
-                            "correct":prediction==example["answer"]})
+                            "correct":prediction is not None and prediction==gold_answer})
         print(f"{end}/{len(examples)}")
     torch.cuda.synchronize()
     elapsed=time.perf_counter()-start_time
@@ -110,7 +107,7 @@ def evaluate(limit=None,batch_size=8):
     throughput=total/elapsed
     print()
     print(f"accuracy:{accuracy:.4f}")
-    print(f"throughput{throughput:.3f}examples/s")
+    print(f"throughput:{throughput:.3f} examples/s")
 
     #some parse-failures instances
     failures=[result for result in results if result["prediction"] is None]
@@ -121,9 +118,9 @@ def evaluate(limit=None,batch_size=8):
         print(result["model_output"])
 
     #save results
-    output_dir=(Path(RESULTS_VOLUME_MOUNT_PATH)/"mmlu_zero_shot")
-    output_dir.mkdir(parents=True,exist_ok=True)
-    with open(output_dir/"results.jsonl","w",encoding="utf-8")  as f:
+    save_dir=(Path(output_dir)/"gsm8k_zero_shot")
+    save_dir.mkdir(parents=True,exist_ok=True)
+    with open(save_dir/"results.jsonl","w",encoding="utf-8")  as f:
         for result in results:
             f.write(json.dumps(result,ensure_ascii=False)+"\n")
     summary={"total":total,
@@ -132,16 +129,19 @@ def evaluate(limit=None,batch_size=8):
                 "failed_parses":failed_parses,
                 "generation_seconds":elapsed,
                 "examples_per_second":throughput}
-    with open(output_dir/"summary.json","w",encoding="utf-8")as f:
+    with open(save_dir/"summary.json","w",encoding="utf-8")as f:
         json.dump(summary,f,indent=2)
 
 def make_parser():
     parser=argparse.ArgumentParser()
+    parser.add_argument("--model_path",type=str,required=True)
+    parser.add_argument("--output_dir",type=str,default="results")
     parser.add_argument("--batch_size",type=int,default=8)
+    parser.add_argument("--max_new_tokens",type=int,default=512)
     parser.add_argument("--limit",type=int,default=None)
     return parser
 
 if __name__=="__main__":
     args=make_parser().parse_args()
-    evaluate(limit=args.limit,batch_size=args.batch_size)
+    evaluate(model_path=args.model_path,output_dir=args.output_dir,limit=args.limit,batch_size=args.batch_size,max_new_tokens=args.max_new_tokens)
 

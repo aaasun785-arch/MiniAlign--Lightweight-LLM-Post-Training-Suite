@@ -1,15 +1,18 @@
 import torch
 import json
+from pathlib import Path
 from torch.utils.data import Dataset,DataLoader
 import random
 
 from xopen import xopen
 
+ALPACA_PROMPT_PATH = Path(__file__).resolve().parent / "prompts_safety" / "alpaca_sft.prompt"
+
 class SFT_dataset(Dataset):
     def __init__(self,tokenizer,dataset_path,seq_length,shuffle):
         super().__init__()
         self.seq_length=seq_length
-        with open("cs336_alignment/prompts_safety/alpaca_sft.prompt","r",encoding="utf-8") as f:
+        with open(ALPACA_PROMPT_PATH,"r",encoding="utf-8") as f:
             template=f.read()
         documents=[]
         with xopen(dataset_path,"rt")as f:

@@ -8,10 +8,8 @@ from pathlib import Path
 
 import torch
 
-from cs336_alignment.MMLU import parse_mmlu_response 
-from cs336_alignment.modal_utils_safety import app,BASE_MODEL_PATH,RESULTS_VOLUME_MOUNT_PATH,submit_commands
-from transformers import AutoTokenizer,AutoModelForCausalLM
 from cs336_alignment.MMLU import parse_mmlu_response
+from transformers import AutoTokenizer,AutoModelForCausalLM
 MMLU_DIR=Path("data/mmlu/test")
 MMLU_PROMPT_PATH=Path("cs336_alignment/prompts_safety/mmlu_zero_shot.prompt")
 SYSTEM_PROMPT_PATH=Path("cs336_alignment/prompts_safety/zero_shot_system_prompt.prompt")
@@ -27,7 +25,7 @@ def build_task_prompt(template,
 
 def build_full_prompt(system_template,
                       instructions):
-    return system_template.format(instructions=instructions)
+    return system_template.format(instruction=instructions)
 
 def build_prompt(example:dict,
                  mmlu_template:str,
@@ -51,12 +49,12 @@ def load_mmlu()->list[dict]:
     return examples
 
 @torch.inference_mode()
-def evaluate(limit=None,batch_size=8):
+def evaluate(model_path:str,output_dir:str="results",limit=None,batch_size=8):
     #load mmlu
     examples=load_mmlu()
     if limit is not None:
         examples=examples[:limit]
-    print(f"loaded{len(examples)}examples")
+    print(f"loaded {len(examples)} examples")
 
     #load prompt template
     mmlu_template=MMLU_PROMPT_PATH.read_text(encoding="utf-8")
@@ -64,13 +62,13 @@ def evaluate(limit=None,batch_size=8):
     prompts=[build_prompt(example,mmlu_template,system_template) for example in examples]
     
     #load tokenizer
-    tokenizer=AutoTokenizer.from_pretrained(BASE_MODEL_PATH)
+    tokenizer=AutoTokenizer.from_pretrained(model_path)
     tokenizer.padding_side="left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token=tokenizer.eos_token
 
     #load model
-    model=AutoModelForCausalLM.from_pretrained(BASE_MODEL_PATH,torch_dtype=torch.bfloat16).to("cuda")
+    model=AutoModelForCausalLM.from_pretrained(model_path,torch_dtype=torch.bfloat16).to("cuda")
     model.eval()
     results=[]#list[dict]
     torch.cuda.synchronize()#等待之前GPU上的工作完成
@@ -95,15 +93,15 @@ def evaluate(limit=None,batch_size=8):
         for example,model_output in zip(batch_examples,generations):
             if "# Query:" in model_output:
                 model_output=model_output.split("# Query:",1)[0]
-                model_output=model_output.strip()
-                prediction=parse_mmlu_response(example,model_output)
-                results.append({**example,
-                                "model_output":model_output,
-                                "prediction":prediction,
-                                "correct":prediction==example["answer"]})
-            print(f"{end}/{len(examples)}")
-        torch.cuda.synchronize()
-        elapsed=time.perf_counter()-start_time
+            model_output=model_output.strip()
+            prediction=parse_mmlu_response(example,model_output)
+            results.append({**example,
+                            "model_output":model_output,
+                            "prediction":prediction,
+                            "correct":prediction==example["answer"]})
+        print(f"{end}/{len(examples)}")
+    torch.cuda.synchronize()
+    elapsed=time.perf_counter()-start_time
 
     #metrics
     total=len(results)
@@ -113,7 +111,7 @@ def evaluate(limit=None,batch_size=8):
     throughput=total/elapsed
     print()
     print(f"accuracy:{accuracy:.4f}")
-    print(f"throughput{throughput:.3f}examples/s")
+    print(f"throughput:{throughput:.3f} examples/s")
 
     #some parse-failures instances
     failures=[result for result in results if result["prediction"] is None]
@@ -124,9 +122,9 @@ def evaluate(limit=None,batch_size=8):
         print(result["model_output"])
 
     #save results
-    output_dir=(Path(RESULTS_VOLUME_MOUNT_PATH)/"mmlu_zero_shot")
-    output_dir.mkdir(parents=True,exist_ok=True)
-    with open(output_dir/"results.jsonl","w",encoding="utf-8")  as f:
+    save_dir=(Path(output_dir)/"mmlu_zero_shot")
+    save_dir.mkdir(parents=True,exist_ok=True)
+    with open(save_dir/"results.jsonl","w",encoding="utf-8")  as f:
         for result in results:
             f.write(json.dumps(result,ensure_ascii=False)+"\n")
     summary={"total":total,
@@ -135,16 +133,18 @@ def evaluate(limit=None,batch_size=8):
                 "failed_parses":failed_parses,
                 "generation_seconds":elapsed,
                 "examples_per_second":throughput}
-    with open(output_dir/"summary.json","w",encoding="utf-8")as f:
+    with open(save_dir/"summary.json","w",encoding="utf-8")as f:
         json.dump(summary,f,indent=2)
 
 def make_parser():
     parser=argparse.ArgumentParser()
+    parser.add_argument("--model_path",type=str,required=True)
+    parser.add_argument("--output_dir",type=str,default="results")
     parser.add_argument("--batch_size",type=int,default=8)
     parser.add_argument("--limit",type=int,default=None)
     return parser
 
 if __name__=="__main__":
     args=make_parser().parse_args()
-    evaluate(limit=args.limit,batch_size=args.batch_size)
+    evaluate(model_path=args.model_path,output_dir=args.output_dir,limit=args.limit,batch_size=args.batch_size)
 

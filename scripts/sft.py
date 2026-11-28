@@ -1,5 +1,7 @@
 import argparse
 import math
+import random
+import shutil
 from pathlib import Path
 
 import torch
@@ -13,6 +15,78 @@ from transformers import (
 )
 
 from cs336_alignment.SFT import SFT_dataset
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def find_latest_checkpoint(output_dir: Path) -> Path | None:
+    if not output_dir.exists():
+        return None
+    ckpts = []
+    for p in output_dir.iterdir():
+        if p.is_dir() and p.name.startswith("step_") and (p / "training_state.pt").exists():
+            try:
+                step = int(p.name.removeprefix("step_"))
+                ckpts.append((step, p))
+            except ValueError:
+                continue
+    if not ckpts:
+        return None
+    ckpts.sort(key=lambda x: x[0])
+    return ckpts[-1][1]
+
+
+def cleanup_old_checkpoints(output_dir: Path, keep_last_n: int):
+    if keep_last_n <= 0 or not output_dir.exists():
+        return
+    ckpts = []
+    for p in output_dir.iterdir():
+        if p.is_dir() and p.name.startswith("step_") and (p / "training_state.pt").exists():
+            try:
+                step = int(p.name.removeprefix("step_"))
+                ckpts.append((step, p))
+            except ValueError:
+                continue
+    ckpts.sort(key=lambda x: x[0])
+    for _, old_dir in ckpts[:-keep_last_n]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def save_checkpoint(
+    ckpt_dir: Path,
+    model,
+    tokenizer,
+    optimizer,
+    scheduler,
+    optimizer_step: int,
+    batch_idx: int,
+    wandb_run_id: str | None,
+):
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(ckpt_dir)
+    tokenizer.save_pretrained(ckpt_dir)
+    state = {
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "optimizer_step": optimizer_step,
+        "batch_idx": batch_idx,
+        "wandb_run_id": wandb_run_id,
+        "py_rng_state": random.getstate(),
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_state": (
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        ),
+    }
+    # 先写临时文件再原子替换，防止保存中途断连导致 checkpoint 损坏
+    tmp_path = ckpt_dir / "training_state.pt.tmp"
+    final_path = ckpt_dir / "training_state.pt"
+    torch.save(state, tmp_path)
+    tmp_path.replace(final_path)
 
 
 def evaluate(model, dataloader, device):
@@ -43,11 +117,33 @@ def evaluate(model, dataloader, device):
 
 def train(args):
     device = "cuda"
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 0. 解析是否断点续训
+    resume_dir: Path | None = None
+    if args.resume_from_checkpoint:
+        if args.resume_from_checkpoint == "auto":
+            resume_dir = find_latest_checkpoint(output_dir)
+            if resume_dir is not None:
+                print(f"Auto-resuming from latest checkpoint: {resume_dir}")
+            else:
+                print("No existing checkpoint found; starting from scratch.")
+        else:
+            resume_dir = Path(args.resume_from_checkpoint)
+            if not (resume_dir / "training_state.pt").exists():
+                raise FileNotFoundError(
+                    f"Checkpoint state not found: {resume_dir / 'training_state.pt'}"
+                )
+            print(f"Resuming from checkpoint: {resume_dir}")
+
+    # 固定随机种子，保证断点续训时数据顺序一致
+    set_seed(args.seed)
+
+    load_path = str(resume_dir) if resume_dir is not None else args.model_path
 
     # 1. tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.model_path
-    )
+    tokenizer = AutoTokenizer.from_pretrained(load_path)
 
     # 2. datasets
     train_dataset = SFT_dataset(
@@ -64,11 +160,14 @@ def train(args):
         shuffle=False,
     )
 
-    # 3. dataloaders
+    # 3. dataloaders（使用固定 seed 的 generator，续训跳过已跑 batch 时顺序完全一致）
+    dl_generator = torch.Generator()
+    dl_generator.manual_seed(args.seed)
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
+        generator=dl_generator,
     )
 
     val_loader = DataLoader(
@@ -79,14 +178,18 @@ def train(args):
 
     # 4. model
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_path,
+        load_path,
         torch_dtype=torch.bfloat16,
-        attn_implementation="flash_attention_2",
+        attn_implementation=args.attn_implementation,
     ).to(device)
+
+    model.config.use_cache = False
+    if args.gradient_checkpointing:
+        model.gradient_checkpointing_enable()
 
     model.train()
 
-    # 5. optimizer
+    # 5. optimizer & scheduler
     optimizer = AdamW(
         model.parameters(),
         lr=args.lr,
@@ -94,8 +197,9 @@ def train(args):
     )
 
     # 一个 optimizer step 包含多个 microbatch
+    num_batches = len(train_loader)
     num_update_steps = math.ceil(
-        len(train_loader)
+        num_batches
         / args.gradient_accumulation_steps
     )
 
@@ -112,11 +216,66 @@ def train(args):
     optimizer.zero_grad()
 
     optimizer_step = 0
+    last_batch_idx = -1
+    wandb_run_id: str | None = None
 
-    # 6. 一个 epoch
+    if resume_dir is not None:
+        state = torch.load(
+            resume_dir / "training_state.pt",
+            map_location="cpu",
+            weights_only=False,
+        )
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        optimizer_step = state["optimizer_step"]
+        last_batch_idx = state["batch_idx"]
+        wandb_run_id = state.get("wandb_run_id")
+        if state.get("py_rng_state") is not None:
+            random.setstate(state["py_rng_state"])
+        if state.get("torch_rng_state") is not None:
+            torch.set_rng_state(state["torch_rng_state"])
+        if torch.cuda.is_available() and state.get("cuda_rng_state") is not None:
+            torch.cuda.set_rng_state_all(state["cuda_rng_state"])
+        print(
+            f"Restored state: optimizer_step={optimizer_step}, "
+            f"skipping batches <= {last_batch_idx}"
+        )
+
+    # 6. wandb
+    wandb = None
+    if args.use_wandb:
+        import wandb as _wandb
+        wandb = _wandb
+        wandb_kwargs = {
+            "project": args.wandb_project,
+            "name": args.wandb_run_name,
+            "entity": args.wandb_entity,
+            "config": vars(args),
+        }
+        if wandb_run_id is not None:
+            wandb_kwargs["id"] = wandb_run_id
+            wandb_kwargs["resume"] = "allow"
+        run = wandb.init(**wandb_kwargs)
+        wandb_run_id = run.id
+
+    accum_loss = 0.0
+
+    # 7. 一个 epoch
     for batch_idx, batch in enumerate(train_loader):
+        if batch_idx <= last_batch_idx:
+            continue
+
         input_ids = batch["input_ids"].to(device)
         labels = batch["labels"].to(device)
+
+        # 当前 accumulation window 实际包含的 microbatch 数（处理末尾余数）
+        window_start = (
+            batch_idx // args.gradient_accumulation_steps
+        ) * args.gradient_accumulation_steps
+        current_accum_steps = min(
+            args.gradient_accumulation_steps,
+            num_batches - window_start,
+        )
 
         # forward
         logits = model(input_ids).logits
@@ -127,19 +286,17 @@ def train(args):
         )
 
         # gradient accumulation
-        scaled_loss = (
-            loss
-            / args.gradient_accumulation_steps
+        scaled_loss = loss / current_accum_steps
+        scaled_loss.backward()
+        accum_loss += scaled_loss.item()
+
+        is_step_boundary = (
+            (batch_idx + 1) % args.gradient_accumulation_steps == 0
+            or (batch_idx + 1) == num_batches
         )
 
-        scaled_loss.backward()
-
-        if (
-            (batch_idx + 1)
-            % args.gradient_accumulation_steps
-            == 0
-        ):
-            torch.nn.utils.clip_grad_norm_(
+        if is_step_boundary:
+            grad_norm = torch.nn.utils.clip_grad_norm_(
                 model.parameters(),
                 args.max_grad_norm,
             )
@@ -151,11 +308,29 @@ def train(args):
             optimizer_step += 1
 
             if optimizer_step % args.log_every == 0:
-                print(
-                    f"step={optimizer_step} "
-                    f"train_loss={loss.item():.4f} "
-                    f"lr={scheduler.get_last_lr()[0]:.2e}"
+                current_lr = scheduler.get_last_lr()[0]
+                grad_norm_val = (
+                    grad_norm.item()
+                    if isinstance(grad_norm, torch.Tensor)
+                    else float(grad_norm)
                 )
+                print(
+                    f"step={optimizer_step}/{num_update_steps} "
+                    f"train_loss={accum_loss:.4f} "
+                    f"grad_norm={grad_norm_val:.4f} "
+                    f"lr={current_lr:.2e}"
+                )
+                if args.use_wandb:
+                    wandb.log(
+                        {
+                            "train/loss": accum_loss,
+                            "train/lr": current_lr,
+                            "train/grad_norm": grad_norm_val,
+                        },
+                        step=optimizer_step,
+                    )
+
+            accum_loss = 0.0
 
             if optimizer_step % args.eval_every == 0:
                 val_loss = evaluate(
@@ -168,21 +343,28 @@ def train(args):
                     f"step={optimizer_step} "
                     f"val_loss={val_loss:.4f}"
                 )
+                if args.use_wandb:
+                    wandb.log(
+                        {"val/loss": val_loss},
+                        step=optimizer_step,
+                    )
 
-    # 7. 如果最后剩余一些 microbatch
-    if (
-        len(train_loader)
-        % args.gradient_accumulation_steps
-        != 0
-    ):
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(),
-            args.max_grad_norm,
-        )
-
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad()
+            if args.save_every > 0 and optimizer_step % args.save_every == 0:
+                ckpt_dir = output_dir / f"step_{optimizer_step}"
+                save_checkpoint(
+                    ckpt_dir=ckpt_dir,
+                    model=model,
+                    tokenizer=tokenizer,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    optimizer_step=optimizer_step,
+                    batch_idx=batch_idx,
+                    wandb_run_id=wandb_run_id,
+                )
+                cleanup_old_checkpoints(
+                    output_dir, args.keep_last_n_checkpoints
+                )
+                print(f"Saved checkpoint to {ckpt_dir}")
 
     # 8. final validation
     val_loss = evaluate(
@@ -192,18 +374,17 @@ def train(args):
     )
 
     print(f"final_val_loss={val_loss:.4f}")
+    if args.use_wandb:
+        wandb.log({"val/loss": val_loss}, step=optimizer_step)
 
-    # 9. save
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
+    # 9. save final model
     model.save_pretrained(output_dir)
     tokenizer.save_pretrained(output_dir)
 
     print(f"Saved model to {output_dir}")
+
+    if args.use_wandb:
+        wandb.finish()
 
 
 def make_parser():
@@ -272,6 +453,57 @@ def make_parser():
         "--eval_every",
         type=int,
         default=100,
+    )
+    parser.add_argument(
+        "--save_every",
+        type=int,
+        default=100,
+    )
+    parser.add_argument(
+        "--keep_last_n_checkpoints",
+        type=int,
+        default=2,
+    )
+    parser.add_argument(
+        "--resume_from_checkpoint",
+        type=str,
+        default=None,
+        help="设为 'auto' 自动从 output_dir 下最新 step_* 续训，或传入具体 checkpoint 目录路径",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+    )
+    parser.add_argument(
+        "--use_wandb",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--wandb_project",
+        type=str,
+        default="cs336-alignment-sft",
+    )
+    parser.add_argument(
+        "--wandb_run_name",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--wandb_entity",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
+        "--attn_implementation",
+        type=str,
+        default="sdpa",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
     )
     return parser
 

@@ -15,12 +15,6 @@ ALPACA_PROMPT_PATH = Path(
     "cs336_alignment/prompts_safety/alpaca_sft.prompt"
 )
 
-# 改成你训练完成后的 SFT 模型路径
-MODEL_PATH = "/path/to/your/sft_model"
-
-# 自己租服务器时可以直接设为 results
-RESULTS_VOLUME_MOUNT_PATH = "results"
-
 
 def build_prompt(
     example: dict,
@@ -53,6 +47,8 @@ def load_alpaca() -> list[dict]:
 
 @torch.inference_mode()
 def evaluate(
+    model_path: str,
+    output_dir: str = "results",
     limit=None,
     batch_size=8,
 ):
@@ -79,7 +75,7 @@ def evaluate(
 
     # 3. load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_PATH
+        model_path
     )
 
     tokenizer.padding_side = "left"
@@ -89,7 +85,7 @@ def evaluate(
 
     # 4. load SFT model
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH,
+        model_path,
         torch_dtype=torch.bfloat16,
     ).to("cuda")
 
@@ -167,17 +163,17 @@ def evaluate(
     )
 
     # 7. save as JSON array
-    output_dir = (
-        Path(RESULTS_VOLUME_MOUNT_PATH)
+    save_dir = (
+        Path(output_dir)
         / "alpaca_sft"
     )
 
-    output_dir.mkdir(
+    save_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    output_path = output_dir / "results.json"
+    output_path = save_dir / "results.json"
 
     with open(
         output_path,
@@ -198,6 +194,18 @@ def make_parser():
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
+        "--model_path",
+        type=str,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="results",
+    )
+
+    parser.add_argument(
         "--batch_size",
         type=int,
         default=8,
@@ -216,6 +224,8 @@ if __name__ == "__main__":
     args = make_parser().parse_args()
 
     evaluate(
+        model_path=args.model_path,
+        output_dir=args.output_dir,
         limit=args.limit,
         batch_size=args.batch_size,
     )
