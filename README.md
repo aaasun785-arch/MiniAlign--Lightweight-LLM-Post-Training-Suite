@@ -1,9 +1,9 @@
-# CS336 Spring 2026 Assignment 5: Alignment (Reasoning RL & RLHF)
+# CS336 Spring 2026 Assignment 5: Alignment
 
 本仓库为 Stanford **CS336 Spring 2026 Assignment 5 (Alignment)** 的个人实现与实验记录，包含：
 - **Reasoning RL（GRPO 及变体）**：已完成全部核心算法函数（`cs336_alignment/grpo.py`，通过全部 **19/19 单元测试**）、`OLMo-2-0425-1B` Prompting Baselines 评测、完整 RL 训练脚本（`scripts/grpo_experiment_standard.py`）以及讲义全部理论与思考题解答（[grpo_writeup_answers.md](./grpo_writeup_answers.md)）。
-  > **说明**：受限于算力资源，本项目**未实际运行 GRPO / RL 在线强化学习训练实验**，但实验所需的全部核心函数、训练与消融脚本（支持双卡 vLLM + NCCL 与单卡 Colab L4 模式）均已完整实现并验证。
-- **Safety & RLHF Supplement（SFT & DPO）**：已完成 `Qwen2.5-1.5B` SFT 训练与多基准评测，以及基于 Anthropic HH 数据的 `Qwen2.5-1.5B-Instruct` / `SmolLM2-1.7B-SFT-Only` DPO 偏好对齐训练。
+  > **说明**：受限于算力资源，本项目**未实际运行 GRPO / RL 在线强化学习训练实验**，但实验所需的全部核心函数、训练与消融脚本（支持双卡 vLLM + NCCL 与单卡模式）均已完整实现并验证。
+- **SFT & DPO（Safety & RLHF Supplement）**：已完成 `Qwen2.5-1.5B` SFT 训练与多基准评测，以及基于 Anthropic HH 数据的 `Qwen2.5-1.5B-Instruct` / `SmolLM2-1.7B-SFT-Only` DPO 偏好对齐训练。
 
 ---
 
@@ -61,7 +61,7 @@
 ### 4. GRPO / RL 实验状态
 
 - **核心函数与单元测试**：`cs336_alignment/grpo.py` 已完整实现 `tokenize_prompt_and_output`、`get_response_log_probs`、`compute_rollout_rewards`、`compute_group_normalized_rewards`（支持 `mean`/`none` baseline 与 `std`/`none`/`mean` normalizer）、`compute_policy_gradient_loss`（支持 `none`/`noclip`/`grpo`/`gspo`）、`aggregate_loss_across_microbatch`（支持 `sequence`/`constant`）以及带 zero-advantage 样本剪枝的 `grpo_train_step`，**`tests/test_grpo.py` 全部 19/19 通过**。
-- **训练脚本**：`scripts/grpo_experiment_standard.py` 已完整给出（支持双卡 vLLM + NCCL 权重同步、单卡 Colab L4 模式及所有算法变体命令行切换），但**尚未在多卡 GPU 上执行实际 RL 训练**。
+- **训练脚本**：`scripts/grpo_experiment_standard.py` 已完整给出（支持双卡 vLLM + NCCL 权重同步、单卡 模式及所有算法变体命令行切换）。
 
 ---
 
