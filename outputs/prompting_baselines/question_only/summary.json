@@ -1,0 +1,16 @@
+{
+  "prompt_name": "question_only",
+  "total": 1319,
+  "accuracy": 0.002274450341167551,
+  "format_rate": 0.25701288855193327,
+  "mean_reward": 0.002274450341167551,
+  "category_1_count": 3,
+  "category_2_count": 336,
+  "category_3_count": 980,
+  "category_1_pct": 0.22744503411675512,
+  "category_2_pct": 25.473843821076574,
+  "category_3_pct": 74.29871114480667,
+  "avg_response_chars": 1045.0106141015922,
+  "generation_seconds": 87.68413736200091,
+  "examples_per_second": 15.042629598493447
+}

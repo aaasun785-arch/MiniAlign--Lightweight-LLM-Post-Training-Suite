@@ -1,0 +1,8 @@
+{
+  "total": 1000,
+  "correct": 391,
+  "accuracy": 0.391,
+  "failed_parses": 246,
+  "generation_seconds": 51.90077815400218,
+  "examples_per_second": 19.26753385147247
+}
