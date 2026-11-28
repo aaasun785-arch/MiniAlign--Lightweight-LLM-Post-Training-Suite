@@ -124,7 +124,7 @@ uv run python -u scripts/grpo_experiment_standard.py \
     --wandb-group grpo_standard
 ```
 
-**单卡 Colab L4（免 vLLM + SDPA + 8-bit AdamW + 断点续训）：**
+**单卡（免 vLLM + SDPA + 8-bit AdamW + 断点续训）：**
 ```bash
 python -u scripts/grpo_experiment_standard.py \
     --backend hf \
