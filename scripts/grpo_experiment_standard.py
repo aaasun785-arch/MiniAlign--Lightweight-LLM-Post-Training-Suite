@@ -3,14 +3,14 @@
 Implements Problem (grpo_experiments_standard_on_policy) from CS336 Assignment 5,
 and supports both:
   1. Two-GPU vLLM server + NCCL weight sync (`--backend vllm_server`, default)
-  2. Single-GPU Colab L4 mode (`--backend hf --gradient-checkpointing`) with
+  2. Single-GPU mode (`--backend hf --gradient-checkpointing`) with
      SDPA fallback, optional 8-bit AdamW, and checkpoint resume.
 
 Example (2-GPU vLLM server):
     uv run python -u scripts/grpo_experiment_standard.py \
         --num-rollout-steps 200 --seed 0
 
-Example (Single-GPU Colab L4):
+Example (Single-GPU):
     python -u scripts/grpo_experiment_standard.py \
         --backend hf --policy-device cuda:0 --attn-implementation sdpa \
         --gradient-checkpointing --gradient-accumulation-steps 64 \

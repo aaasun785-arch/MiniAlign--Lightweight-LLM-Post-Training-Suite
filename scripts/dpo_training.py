@@ -8,12 +8,15 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 
-from cs336_alignment.dpo import ALPACA_PROMPT_PATH
 from cs336_alignment.look_at_hh import load_hh
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# 基于当前文件绝对路径定位 prompt 模板，不受运行工作目录影响
+ALPACA_PROMPT_PATH = (
+    REPO_ROOT / "cs336_alignment" / "prompts_safety" / "alpaca_sft.prompt"
+)
 
 
 def set_seed(seed: int):
@@ -87,44 +90,54 @@ def save_checkpoint(
     tmp_path.replace(final_path)
 
 
-def encode_one(
-    tokenizer,
+def tokenize(
+    tokenizer: PreTrainedTokenizerBase,
     template: str,
     prompt: str,
     response: str,
     max_length: int,
-) -> list[int]:
+) -> torch.Tensor:
     text = template.format(instruction=prompt, response=response)
-    ids = tokenizer.encode(
+    # ids.shape=[1, L]，分词并返回 PyTorch Tensor，add_special_tokens=True 自动添加默认特殊 token
+    ids = tokenizer(
         text,
+        return_tensors="pt",
         add_special_tokens=True,
         truncation=True,
         max_length=max_length,
-    )
-    if len(ids) > 0 and ids[-1] != tokenizer.eos_token_id and len(ids) < max_length:
-        ids.append(tokenizer.eos_token_id)
+    )["input_ids"]
+    # 检查末尾是否已有 EOS token，没有且未达 max_length 则手动补上（保证模型学会在结尾输出 EOS）
+    if (
+        ids.shape[1] > 0
+        and ids[0, -1].item() != tokenizer.eos_token_id
+        and ids.shape[1] < max_length
+    ):
+        eos = ids.new_tensor([[tokenizer.eos_token_id]])
+        ids = torch.cat([ids, eos], dim=1)
     return ids
 
 
 def collate_dpo_batch(
     batch_examples: list[dict],
-    tokenizer,
+    tokenizer: PreTrainedTokenizerBase,
     template: str,
     max_length: int,
-    batch_ref_diffs: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | None] | None:
-    """将 B 条 (chosen, rejected) 拼成 [2B, T] 的 right-padded batch。"""
-    chosen_seqs: list[list[int]] = []
-    rejected_seqs: list[list[int]] = []
+) -> tuple[torch.Tensor, torch.Tensor, list[int]] | None:
+    """将 B 条 (chosen, rejected) 拼成 [2B, T] 的 right-padded batch，并返回有效样本在 batch 中的下标。"""
+    chosen_seqs: list[torch.Tensor] = []
+    rejected_seqs: list[torch.Tensor] = []
     valid_indices: list[int] = []
 
     for idx, ex in enumerate(batch_examples):
-        c_ids = encode_one(tokenizer, template, ex["instruction"], ex["chosen"], max_length)
-        r_ids = encode_one(tokenizer, template, ex["instruction"], ex["rejected"], max_length)
-        if len(c_ids) < 2 or len(r_ids) < 2:
+        prompt = ex["instruction"]
+        response_chosen = ex["chosen"]
+        response_rejected = ex["rejected"]
+        chosen_ids = tokenize(tokenizer, template, prompt, response_chosen, max_length)
+        rejected_ids = tokenize(tokenizer, template, prompt, response_rejected, max_length)
+        if chosen_ids.shape[1] < 2 or rejected_ids.shape[1] < 2:
             continue
-        chosen_seqs.append(c_ids)
-        rejected_seqs.append(r_ids)
+        chosen_seqs.append(chosen_ids)
+        rejected_seqs.append(rejected_ids)
         valid_indices.append(idx)
 
     num_pairs = len(chosen_seqs)
@@ -132,53 +145,69 @@ def collate_dpo_batch(
         return None
 
     all_seqs = chosen_seqs + rejected_seqs
-    max_len = max(len(s) for s in all_seqs)
+    max_len = max(s.shape[1] for s in all_seqs)
     pad_id = tokenizer.pad_token_id
 
-    input_ids = torch.full((2 * num_pairs, max_len), pad_id, dtype=torch.long)
+    ids = torch.full((2 * num_pairs, max_len), pad_id, dtype=torch.long)
     attention_mask = torch.zeros((2 * num_pairs, max_len), dtype=torch.long)
 
     for i, seq in enumerate(all_seqs):
-        seq_len = len(seq)
-        input_ids[i, :seq_len] = torch.tensor(seq, dtype=torch.long)
+        seq_len = seq.shape[1]
+        ids[i, :seq_len] = seq[0]
         attention_mask[i, :seq_len] = 1
 
-    valid_ref_diffs = (
-        batch_ref_diffs[valid_indices] if batch_ref_diffs is not None else None
-    )
-    return input_ids, attention_mask, num_pairs, valid_ref_diffs
+    return ids, attention_mask, valid_indices
 
 
-def batched_sequence_logprob(
-    model,
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
+def sequence_logprob(
+    model: torch.nn.Module,
+    ids: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    inputs = input_ids[:, :-1]
-    labels = input_ids[:, 1:]
-    attn_mask = attention_mask[:, :-1]
-    label_mask = attention_mask[:, 1:].float()
+    inputs = ids[:, :-1]
+    labels = ids[:, 1:]
+    attn_mask = attention_mask[:, :-1] if attention_mask is not None else None
+    label_mask = attention_mask[:, 1:].float() if attention_mask is not None else None
 
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
         logits = model(input_ids=inputs, attention_mask=attn_mask).logits
 
     log_probs = F.log_softmax(logits.float(), dim=-1)
+    # gather 按 labels 取出目标 token 的 log_prob：(B, T, V) -> (B, T, 1)，squeeze(-1) 变回二维 (B, T)
     token_log_probs = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-    return (token_log_probs * label_mask).sum(dim=-1)
+    if label_mask is not None:
+        return (token_log_probs * label_mask).sum(dim=-1)
+    return token_log_probs.sum(dim=-1)
+
+
+def sequence_logp_diff(
+    model: torch.nn.Module,
+    ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    num_pairs: int,
+    device: str,
+) -> torch.Tensor:
+    """计算一个 batch 的 chosen_logp - rejected_logp（lm 与 lm_ref 共用）。"""
+    ids = ids.to(device, non_blocking=True)
+    attention_mask = attention_mask.to(device, non_blocking=True)
+    logps = sequence_logprob(model, ids, attention_mask)
+    chosen_logp = logps[:num_pairs]
+    rejected_logp = logps[num_pairs:]
+    return chosen_logp - rejected_logp
 
 
 @torch.inference_mode()
 def precompute_ref_diffs(
     model_path: str,
     examples: list[dict],
-    tokenizer,
+    tokenizer: PreTrainedTokenizerBase,
     template: str,
     max_length: int,
     batch_size: int,
     attn_implementation: str,
     device: str,
 ) -> torch.Tensor:
-    """用冻结的 bf16 lm_ref 一次性预计算每条样本的 ref_chosen_logp - ref_rejected_logp。"""
+    """用冻结的 bf16 lm_ref 一次性预计算每条样本的 ref_diff = ref_chosen_logp - ref_rejected_logp。"""
     lm_ref = AutoModelForCausalLM.from_pretrained(
         model_path,
         torch_dtype=torch.bfloat16,
@@ -192,41 +221,17 @@ def precompute_ref_diffs(
 
     for start in range(0, len(examples), batch_size):
         end = min(start + batch_size, len(examples))
-        sub = examples[start:end]
-
-        chosen_seqs = []
-        rejected_seqs = []
-        valid_offsets = []
-        for offset, ex in enumerate(sub):
-            c_ids = encode_one(tokenizer, template, ex["instruction"], ex["chosen"], max_length)
-            r_ids = encode_one(tokenizer, template, ex["instruction"], ex["rejected"], max_length)
-            if len(c_ids) < 2 or len(r_ids) < 2:
-                continue
-            chosen_seqs.append(c_ids)
-            rejected_seqs.append(r_ids)
-            valid_offsets.append(offset)
-
-        num_pairs = len(chosen_seqs)
-        if num_pairs == 0:
+        collated = collate_dpo_batch(
+            examples[start:end], tokenizer, template, max_length
+        )
+        if collated is None:
             continue
-
-        all_seqs = chosen_seqs + rejected_seqs
-        max_len = max(len(s) for s in all_seqs)
-        pad_id = tokenizer.pad_token_id
-        input_ids = torch.full((2 * num_pairs, max_len), pad_id, dtype=torch.long)
-        attention_mask = torch.zeros((2 * num_pairs, max_len), dtype=torch.long)
-        for i, seq in enumerate(all_seqs):
-            L = len(seq)
-            input_ids[i, :L] = torch.tensor(seq, dtype=torch.long)
-            attention_mask[i, :L] = 1
-
-        input_ids = input_ids.to(device, non_blocking=True)
-        attention_mask = attention_mask.to(device, non_blocking=True)
-
-        ref_logps = batched_sequence_logprob(lm_ref, input_ids, attention_mask)
-        diffs = (ref_logps[:num_pairs] - ref_logps[num_pairs:]).cpu()
-        for k, offset in enumerate(valid_offsets):
-            ref_diffs[start + offset] = diffs[k]
+        ids, attention_mask, valid_indices = collated
+        ref_diff = sequence_logp_diff(
+            lm_ref, ids, attention_mask, len(valid_indices), device
+        ).cpu()
+        for k, idx in enumerate(valid_indices):
+            ref_diffs[start + idx] = ref_diff[k]
 
         if (end % (batch_size * 100) == 0) or end == len(examples):
             elapsed = time.perf_counter() - t0
@@ -239,24 +244,20 @@ def precompute_ref_diffs(
     return ref_diffs
 
 
-def compute_batched_dpo_with_ref(
-    lm,
-    input_ids: torch.Tensor,
+def dpo_loss(
+    lm: torch.nn.Module,
+    ids: torch.Tensor,
     attention_mask: torch.Tensor,
     num_pairs: int,
     ref_diff: torch.Tensor,
     beta: float,
     device: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    input_ids = input_ids.to(device, non_blocking=True)
-    attention_mask = attention_mask.to(device, non_blocking=True)
+    policy_diff = sequence_logp_diff(lm, ids, attention_mask, num_pairs, device)
     ref_diff = ref_diff.to(device, non_blocking=True)
-
-    policy_logps = batched_sequence_logprob(lm, input_ids, attention_mask)
-    policy_diff = policy_logps[:num_pairs] - policy_logps[num_pairs:]
-    margins = beta * (policy_diff - ref_diff)
-    losses = -F.logsigmoid(margins)
-    return losses, margins
+    margin = beta * (policy_diff - ref_diff)
+    loss = -F.logsigmoid(margin)
+    return loss, margin
 
 
 @torch.inference_mode()
@@ -280,21 +281,19 @@ def evaluate(
     for start in range(0, len(val_examples), eval_batch_size):
         end = min(start + eval_batch_size, len(val_examples))
         collated = collate_dpo_batch(
-            val_examples[start:end],
-            tokenizer,
-            template,
-            max_length,
-            batch_ref_diffs=val_ref_diffs[start:end],
+            val_examples[start:end], tokenizer, template, max_length
         )
         if collated is None:
             continue
-        input_ids, attention_mask, num_pairs, ref_diff = collated
-        losses, margins = compute_batched_dpo_with_ref(
-            lm, input_ids, attention_mask, num_pairs, ref_diff, beta, device
+        ids, attention_mask, valid_indices = collated
+        num_pairs = len(valid_indices)
+        ref_diff = val_ref_diffs[start:end][valid_indices]
+        loss, margin = dpo_loss(
+            lm, ids, attention_mask, num_pairs, ref_diff, beta, device
         )
-        total_loss += losses.sum().item()
-        total_margin += margins.sum().item()
-        total_correct += (margins > 0.0).sum().item()
+        total_loss += loss.sum().item()
+        total_margin += margin.sum().item()
+        total_correct += (margin > 0.0).sum().item()
         count += num_pairs
 
     lm.train()
@@ -526,22 +525,20 @@ def train(args):
         )
 
         collated = collate_dpo_batch(
-            train_examples[b_start:b_end],
-            tokenizer,
-            template,
-            args.max_length,
-            batch_ref_diffs=train_ref_diffs[b_start:b_end],
+            train_examples[b_start:b_end], tokenizer, template, args.max_length
         )
         if collated is not None:
-            input_ids, attention_mask, num_pairs, ref_diff = collated
-            losses, margins = compute_batched_dpo_with_ref(
-                lm, input_ids, attention_mask, num_pairs, ref_diff, args.beta, device
+            ids, attention_mask, valid_indices = collated
+            num_pairs = len(valid_indices)
+            ref_diff = train_ref_diffs[b_start:b_end][valid_indices]
+            loss, margin = dpo_loss(
+                lm, ids, attention_mask, num_pairs, ref_diff, args.beta, device
             )
-            (losses.sum() / window_total_examples).backward()
+            (loss.sum() / window_total_examples).backward()
 
-            accum_loss += losses.sum().item()
-            accum_margin += margins.sum().item()
-            accum_correct += (margins > 0.0).sum().item()
+            accum_loss += loss.sum().item()
+            accum_margin += margin.sum().item()
+            accum_correct += (margin > 0.0).sum().item()
             accum_count += num_pairs
 
         is_step_boundary = (

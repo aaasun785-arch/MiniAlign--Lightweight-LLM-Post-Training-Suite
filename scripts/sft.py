@@ -2,6 +2,7 @@ import argparse
 import math
 import random
 import shutil
+import time
 from pathlib import Path
 
 import torch
@@ -202,6 +203,12 @@ def train(args):
         num_batches
         / args.gradient_accumulation_steps
     )
+    effective_batch_size = args.batch_size * args.gradient_accumulation_steps
+    print(
+        f"Loaded SFT dataset: train_batches={num_batches}, val_batches={len(val_loader)} | "
+        f"batch_size={args.batch_size} x grad_accum={args.gradient_accumulation_steps} "
+        f"(effective_bs={effective_batch_size}), total_steps={num_update_steps}"
+    )
 
     warmup_steps = int(
         args.warmup_ratio * num_update_steps
@@ -259,8 +266,10 @@ def train(args):
         wandb_run_id = run.id
 
     accum_loss = 0.0
+    accum_count = 0
+    step_start_time = time.perf_counter()
 
-    # 7. 一个 epoch
+    # 7. 一个 epoch（每次迭代处理一个 microbatch）
     for batch_idx, batch in enumerate(train_loader):
         if batch_idx <= last_batch_idx:
             continue
@@ -269,33 +278,34 @@ def train(args):
         labels = batch["labels"].to(device)
 
         # 当前 accumulation window 实际包含的 microbatch 数（处理末尾余数）
-        window_start = (
+        window_start_batch = (
             batch_idx // args.gradient_accumulation_steps
         ) * args.gradient_accumulation_steps
-        current_accum_steps = min(
-            args.gradient_accumulation_steps,
-            num_batches - window_start,
+        window_end_batch = min(
+            window_start_batch + args.gradient_accumulation_steps,
+            num_batches,
         )
+        window_num_batches = window_end_batch - window_start_batch
 
         # forward
         logits = model(input_ids).logits
 
         loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),#[B,T,V]->[B*T,V]
+            logits.reshape(-1, logits.size(-1)),  # [B,T,V]->[B*T,V]
             labels.reshape(-1),
         )
 
         # gradient accumulation
-        scaled_loss = loss / current_accum_steps
-        scaled_loss.backward()
-        accum_loss += scaled_loss.item()
+        (loss / window_num_batches).backward()
+        accum_loss += loss.item()
+        accum_count += 1
 
         is_step_boundary = (
             (batch_idx + 1) % args.gradient_accumulation_steps == 0
             or (batch_idx + 1) == num_batches
         )
 
-        if is_step_boundary:
+        if is_step_boundary and accum_count > 0:
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 model.parameters(),
                 args.max_grad_norm,
@@ -307,30 +317,36 @@ def train(args):
 
             optimizer_step += 1
 
+            step_loss = accum_loss / accum_count
+            grad_norm_val = (
+                grad_norm.item()
+                if isinstance(grad_norm, torch.Tensor)
+                else float(grad_norm)
+            )
+            step_sec = time.perf_counter() - step_start_time
+            step_start_time = time.perf_counter()
+
+            accum_loss = 0.0
+            accum_count = 0
+
             if optimizer_step % args.log_every == 0:
                 current_lr = scheduler.get_last_lr()[0]
-                grad_norm_val = (
-                    grad_norm.item()
-                    if isinstance(grad_norm, torch.Tensor)
-                    else float(grad_norm)
-                )
                 print(
                     f"step={optimizer_step}/{num_update_steps} "
-                    f"train_loss={accum_loss:.4f} "
+                    f"train_loss={step_loss:.4f} "
                     f"grad_norm={grad_norm_val:.4f} "
-                    f"lr={current_lr:.2e}"
+                    f"lr={current_lr:.2e} "
+                    f"({step_sec:.1f}s/step)"
                 )
                 if args.use_wandb:
                     wandb.log(
                         {
-                            "train/loss": accum_loss,
+                            "train/loss": step_loss,
                             "train/lr": current_lr,
                             "train/grad_norm": grad_norm_val,
                         },
                         step=optimizer_step,
                     )
-
-            accum_loss = 0.0
 
             if optimizer_step % args.eval_every == 0:
                 val_loss = evaluate(
@@ -418,11 +434,13 @@ def make_parser():
         "--batch_size",
         type=int,
         default=2,
+        help="训练 microbatch 的样本数",
     )
     parser.add_argument(
         "--gradient_accumulation_steps",
         type=int,
         default=16,
+        help="等效 batch size = batch_size * gradient_accumulation_steps（默认 2*16=32）",
     )
     parser.add_argument(
         "--lr",
