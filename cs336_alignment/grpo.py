@@ -1,3 +1,4 @@
+# 延迟求值类型注解：兼容低版本 Python 使用 list[str]、X | None 等新语法，并避免前向引用问题
 from __future__ import annotations
 import torch
 # PreTrainedModel 是所有 HF 具体模型（如 Olmo2ForCausalLM）的基类，适合做类型注解；AutoModelForCausalLM 只是加载模型的工厂类
@@ -10,6 +11,7 @@ def tokenize_prompt_and_output(
         tokenizer:PreTrainedTokenizerBase,
 )->dict[str,torch.Tensor]:#torch.tensor是工厂函数（即普通的传参返回值的函数），torch.Tensor是类
     pad_token_id=(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id)
+    # prompt 与 output 分开分词后再拼接，设 add_special_tokens=False 避免在 output 开头多插 BOS 等特殊 token
     prompt_ids_list=[
         tokenizer.encode(p,add_special_tokens=False) for p in prompt_strs
     ]
@@ -20,6 +22,7 @@ def tokenize_prompt_and_output(
     max_len=max(len(ids)for ids in concat_list)
     batch_size=len(concat_list)
 
+    # 先创建全为 pad_token_id 的底板张量 (B, max_len)，后续将不同长度的样本写入左侧，右侧自动保持 padding
     full_ids=torch.full((batch_size,max_len),pad_token_id,dtype=torch.long)
     # 先全置 False(0)，prompt 和右侧 padding 都不算 loss，后面只把 response 区间置为 True(1)
     response_mask=torch.zeros((batch_size,max_len-1),dtype=torch.bool)
@@ -44,7 +47,7 @@ def get_response_log_probs(
         input_ids:torch.Tensor,
         labels:torch.Tensor,
         return_token_entropy:bool=False
-)->dict[str,torch.Tensor]:
+)->dict[str,torch.Tensor]: # 返回 {"log_probs": (B, S)}，若 return_token_entropy=True 还包含 {"token_entropy": (B, S)}
     logits=model(input_ids).logits #[B,S,V]
     log_probs_all=torch.nn.functional.log_softmax(logits,dim=-1)
     # gather 要求 index 与 input 维度数相同：labels (B,S) -> unsqueeze(-1) (B,S,1) -> gather 取词表维 (B,S,1) -> squeeze(-1) (B,S)
@@ -90,6 +93,7 @@ def compute_rollout_rewards(
 def compute_group_normalized_rewards(
         raw_rewards:torch.Tensor,
         group_size:int,
+        # Literal 用于在类型注解中限定参数只能取列出的固定字面量值
         baseline:Literal["mean","none"]="mean",
         advantage_eps:float=1e-6,
         advantage_normalizer:Literal["std","none","mean"]="std"
@@ -147,7 +151,7 @@ def compute_policy_gradient_loss(
 
     # importance_reweighting_method 区分 on-policy("none") 与 off-policy("noclip"/"grpo"/"gspo")
     if importance_reweighting_method=="none":
-        # (B, 1)*(B, S)->(B, S) 得到每个 token 的损失项；加负号因为优化器做梯度下降而策略梯度要最大化目标
+        # (B, 1)*(B, S)->(B, S)；RL 中用 advantages 作为权重（A>0 提高概率、A<0 降低概率），加负号转为最小化 loss
         per_token_loss=-advantages*policy_log_probs
         return per_token_loss,metadata
     # old_log_probs 记录采样时的旧策略 log pi_0，off-policy 多步更新时用于修正过时样本的偏差与限制更新幅度
@@ -163,10 +167,12 @@ def compute_policy_gradient_loss(
 
     # PPO/GRPO token 级裁剪：A>0 时 ratio>1+eps 截断梯度，A<0 时 ratio<1-eps 截断梯度；取 minimum 自动覆盖正负两种情况
     if importance_reweighting_method == "grpo":
+        # GRPO 逐 token 独立计算 ratio (B, S)，不像 GSPO 那样先对序列求平均
         ratio = torch.exp(policy_log_probs - old_log_probs)
         unclipped = advantages * ratio
         clipped = advantages * torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
         per_token_loss = -torch.minimum(unclipped, clipped)
+        # bool -> 浮点 0.0/1.0，便于后续与 mask 相乘并求和统计 clip_fraction
         is_clipped = (clipped < unclipped).to(policy_log_probs.dtype)
         metadata["is_clipped"] = is_clipped
         return per_token_loss, metadata
@@ -175,7 +181,9 @@ def compute_policy_gradient_loss(
     if importance_reweighting_method=="gspo":
         log_ratio=policy_log_probs-old_log_probs
         if response_mask is not None:
+            # bool mask 转为同精度浮点 0.0/1.0，便于与 log_ratio 相乘及做浮点除法
             mask_f=response_mask.to(policy_log_probs.dtype)
+            # 只对有效 response token 的 log_ratio 求均值 (B, 1)；clamp(min=1.0) 防止全 0 mask 导致除以 0
             seq_log_ratio=(log_ratio*mask_f).sum(dim=-1,keepdim=True)/(
                 mask_f.sum(dim=-1,keepdim=True).clamp(min=1.0)
             )
@@ -188,6 +196,7 @@ def compute_policy_gradient_loss(
             seq_ratio,1.0-cliprange,1.0+cliprange
         )
         seq_loss=-torch.minimum(unclipped,clipped)
+        # 将序列级 loss (B, 1) 广播视图为 (B, S)（不额外拷贝显存），与其它方法的输出形状保持一致
         per_token_loss=seq_loss.expand_as(policy_log_probs)
         is_clipped=(clipped<unclipped).to(policy_log_probs.dtype).expand_as(policy_log_probs)
         metadata["is_clipped"]=is_clipped
@@ -201,6 +210,7 @@ def aggregate_loss_across_microbatch(
         normalization_constant:int | None=None
 )->torch.Tensor:
     mask_f=mask.to(per_token_policy_gradient_loss.dtype)
+    # 屏蔽 prompt 和 padding 位置，只对模型生成的有效 response token 计算 loss
     masked_loss=per_token_policy_gradient_loss*mask_f
 
     if loss_normalization=="sequence":
@@ -261,7 +271,7 @@ def grpo_train_step(
     labels_all=tokenized["labels"]
     mask_all=tokenized["response_mask"]
 
-    #3.剪枝zero-advantage sample
+    #3.剪枝 zero-advantage sample：找出 advantage != 0 的样本下标并压成 1D，跳过梯度恒为 0 的样本
     active_indices=torch.nonzero(advantages!=0,as_tuple=False).squeeze(-1)
 
     optimizer.zero_grad(set_to_none=True)
@@ -278,8 +288,11 @@ def grpo_train_step(
         }
         return zero_loss,metadata
 
+    # 按 gradient_accumulation_steps 拆分 microbatch：每次前向/反向只驻留小批次激活值并在 backward 后立即释放，
+    # 梯度则原地累加到 param.grad，从而以时间换空间大幅降低峰值显存
     microbatch_size=max(1,total_batch_size//gradient_accumulation_steps)
     total_loss=torch.tensor(0.0,device=device)
+    # 跨 microbatch 分别累加分子/分母，用于计算整个 step 精确的全局平均 token_entropy 与 clip_fraction
     entropy_sum=0.0
     entropy_tokens=0.0
     clipped_sum=0.0
@@ -287,6 +300,7 @@ def grpo_train_step(
 
     for start in range(0,active_indices.numel(),microbatch_size):
         mb_idx=active_indices[start:start+microbatch_size]
+        # PyTorch 高级索引：按 1D 样本下标 mb_idx 从第 0 维同步取出该 microbatch 对应的各张量并搬到 GPU
         mb_input_ids=input_ids_all[mb_idx].to(device)
         mb_labels=labels_all[mb_idx].to(device)
         mb_adv=advantages[mb_idx].to(device)
@@ -323,8 +337,10 @@ def grpo_train_step(
         if loss_normalization=="sequence":
             mb_loss=mb_loss*(mb_idx.numel()/total_batch_size)
         mb_loss.backward()
+        # 必须 detach() 脱离计算图，否则 total_loss 会持有旧 microbatch 的计算图导致激活值无法释放、显存暴涨
         total_loss=total_loss+mb_loss.detach()
 
+        # 纯统计指标：detach 脱离计算图并转 fp32 防止半精度累加误差，乘 mask_f 仅统计有效 response token
         mask_f=mb_mask.to(torch.float32)
         entropy_sum+=(mb_entropy.detach().to(torch.float32)*mask_f).sum().item()
         entropy_tokens+=mask_f.sum().item()
@@ -335,6 +351,7 @@ def grpo_train_step(
             ).sum().item()
             clipped_tokens+=mask_f.sum().item()
 
+    # 全局梯度 L2 范数裁剪：防止梯度爆炸把参数更新坏，同时返回裁剪前的梯度范数用于日志监控
     if max_grad_norm is not None:
         grad_norm=torch.nn.utils.clip_grad_norm_(
             model.parameters(),max_grad_norm
@@ -346,6 +363,7 @@ def grpo_train_step(
             if p.grad is not None
         )**0.5
 
+    # 所有 microbatch 的梯度已在各参数的 param.grad 中原地累加完毕，此时统一更新一次权重（而非每个 microbatch 更新）
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
 
